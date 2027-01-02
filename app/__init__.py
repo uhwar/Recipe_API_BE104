@@ -5,7 +5,6 @@ from functools import wraps
 import jwt
 from flask import Flask, current_app, g, jsonify, request
 from werkzeug.security import check_password_hash, generate_password_hash
-
 from .config import config_by_name
 
 
@@ -105,13 +104,16 @@ def recipe_to_dict(row):
 def create_app(config_name="development"):
     app = Flask(__name__)
     app.config.from_object(config_by_name[config_name])
+    print("CONFIG:", config_name, "DB:", app.config.get("DATABASE"))
     if not app.config.get("JWT_SECRET"):
         raise RuntimeError(
             "JWT_SECRET is not set. Copy .env.example to .env and put a long random secret in it."
         )
-
     app.teardown_appcontext(close_db)
+    from .routes.auth import auth_bp
+    app.register_blueprint(auth_bp, url_prefix="")
     app.before_request(load_current_user)
+    
 
     # --- routes: accounts ---
 
@@ -126,58 +128,7 @@ def create_app(config_name="development"):
             }
         )
 
-    @app.post("/register")
-    def register():
-        data = request.get_json(silent=True) or {}
-        username = (data.get("username") or "").strip()
-        password = data.get("password") or ""
-        if not username or not password:
-            return jsonify({"error": "username and password are required"}), 400
-        if len(password) < 8:
-            return jsonify({"error": "password must be at least 8 characters"}), 400
-        db = get_db()
-        try:
-            cur = db.execute(
-                "INSERT INTO users (username, password_hash, role) VALUES (?, ?, 'user')",
-                (username, generate_password_hash(password)),
-            )
-            db.commit()
-        except sqlite3.IntegrityError:
-            return jsonify({"error": "that username is taken"}), 409
-        row = db.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return jsonify(user_to_dict(row)), 201
 
-    @app.post("/login")
-    def login():
-        data = request.get_json(silent=True) or {}
-        username = (data.get("username") or "").strip()
-        password = data.get("password") or ""
-        if not username or not password:
-            return jsonify({"error": "username and password are required"}), 400
-        row = get_db().execute(
-            "SELECT * FROM users WHERE username = ?", (username,)
-        ).fetchone()
-        if row is None or not check_password_hash(row["password_hash"], password):
-            return jsonify({"error": "invalid username or password"}), 401
-        return jsonify(
-            {
-                "token": issue_token(row),
-                "token_type": "Bearer",
-                "expires_in": 60 * 60,
-                "user": user_to_dict(row),
-            }
-        )
-
-    @app.get("/me")
-    @login_required
-    def me():
-        return jsonify(g.current_user)
-
-    @app.get("/users")
-    @admin_required
-    def list_users():
-        rows = get_db().execute("SELECT * FROM users ORDER BY id").fetchall()
-        return jsonify([user_to_dict(r) for r in rows])
 
     # --- routes: recipes ---
 
@@ -185,18 +136,8 @@ def create_app(config_name="development"):
     def list_recipes():
         db = get_db()
         user = g.current_user
-        if user is None:
-            rows = db.execute(
-                "SELECT * FROM recipes WHERE is_public = 1 ORDER BY id"
-            ).fetchall()
-        elif user["role"] == "admin":
-            rows = db.execute("SELECT * FROM recipes ORDER BY id").fetchall()
-        else:
-            rows = db.execute(
-                "SELECT * FROM recipes WHERE is_public = 1 OR user_id = ? ORDER BY id",
-                (user["id"],),
-            ).fetchall()
-        return jsonify([recipe_to_dict(r) for r in rows])
+        row = fetch_recipes_for_user(db, user)
+        return jsonify([recipe_to_dict(r) for r in row])
 
     @app.get("/recipes/<int:recipe_id>")
     def get_recipe(recipe_id):
